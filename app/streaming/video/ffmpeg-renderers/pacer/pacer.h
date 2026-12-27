@@ -60,6 +60,8 @@ private:
 
     void renderFrame(AVFrame* frame);
 
+    void coalescePendingFrames(QQueue<AVFrame*>& retired);
+
     void dropFrameForEnqueue(QQueue<AVFrame*>& queue);
 
     QQueue<AVFrame*> m_RenderQueue;
@@ -74,6 +76,8 @@ private:
     SDL_Thread* m_VsyncThread;
     AVFrame* m_DeferredFreeFrame;
     bool m_Stopping;
+    // Protected by m_FrameQueueLock. Only set by the async V-sync thread.
+    bool m_VsyncStalled = false;
 
     IVsyncSource* m_VsyncSource;
     IFFmpegRenderer* m_VsyncRenderer;

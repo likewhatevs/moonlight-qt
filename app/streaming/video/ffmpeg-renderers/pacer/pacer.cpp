@@ -122,9 +122,27 @@ int Pacer::vsyncThread(void *context)
     bool async = me->m_VsyncSource->isAsync();
     while (!me->m_Stopping) {
         if (async) {
-            // Wait for the VSync source to invoke signalVsync() or 100ms to elapse
-            QMutexLocker locker(&me->m_FrameQueueLock);
-            me->m_VsyncSignalled.wait(&me->m_FrameQueueLock, 100);
+            // Wayland can withhold callbacks for an obscured surface. Keep
+            // the low-rate watchdog, but never play out a backlog on resume.
+            QQueue<AVFrame*> retired;
+            {
+                QMutexLocker locker(&me->m_FrameQueueLock);
+                bool timeout = !me->m_VsyncSignalled.wait(&me->m_FrameQueueLock, 100);
+                if (me->m_Stopping) {
+                    break;
+                }
+
+                // Include the first callback after a timeout. A focus change
+                // alone does not imply the surface stopped being presented.
+                if (timeout || me->m_VsyncStalled) {
+                    me->coalescePendingFrames(retired);
+                }
+                me->m_VsyncStalled = timeout;
+            }
+
+            for (AVFrame* frame : std::as_const(retired)) {
+                av_frame_free(&frame);
+            }
         }
         else {
             // Let the VSync source wait in the context of our thread
@@ -422,6 +440,29 @@ void Pacer::renderFrame(AVFrame* frame)
     }
 }
 
+// Called with m_FrameQueueLock held. Frames in the pacing queue are newer
+// than those already handed to the renderer. Preserve any outstanding render
+// notification by replacing its payload. Never touch a frame in flight.
+void Pacer::coalescePendingFrames(QQueue<AVFrame*>& retired)
+{
+    m_PacingQueueHistory.clear();
+    m_RenderQueueHistory.clear();
+    // A render already in progress may finish before the new one is consumed.
+    // Model an empty queue so its catch-up logic keeps the replacement.
+    m_RenderQueueHistory.enqueue(0);
+
+    while (m_PacingQueue.size() > 1) {
+        retired.enqueue(m_PacingQueue.dequeue());
+    }
+    while (m_RenderQueue.size() > 1) {
+        retired.enqueue(m_RenderQueue.dequeue());
+    }
+    if (!m_RenderQueue.isEmpty() && !m_PacingQueue.isEmpty()) {
+        retired.enqueue(m_RenderQueue.dequeue());
+        m_RenderQueue.enqueue(m_PacingQueue.dequeue());
+    }
+}
+
 void Pacer::dropFrameForEnqueue(QQueue<AVFrame*>& queue)
 {
     SDL_assert(queue.size() <= MAX_QUEUED_FRAMES);
@@ -439,6 +480,17 @@ void Pacer::submitFrame(AVFrame* frame)
     // Queue the frame and possibly wake up the render thread
     m_FrameQueueLock.lock();
     if (m_VsyncSource != nullptr) {
+        // While callbacks are suppressed there is at most one pending
+        // frame. Refresh it in place even when waitToRender() is blocked.
+        if (m_VsyncStalled && (!m_RenderQueue.isEmpty() || !m_PacingQueue.isEmpty())) {
+            auto& queue = m_RenderQueue.isEmpty() ? m_PacingQueue : m_RenderQueue;
+            SDL_assert(queue.size() == 1);
+            std::swap(frame, queue.head());
+            m_FrameQueueLock.unlock();
+            av_frame_free(&frame);
+            return;
+        }
+
         dropFrameForEnqueue(m_PacingQueue);
         m_PacingQueue.enqueue(frame);
         m_FrameQueueLock.unlock();
